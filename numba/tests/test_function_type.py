@@ -1548,6 +1548,59 @@ class TestFunctionTypeReturnMismatch(TestCase):
         self.assertEqual(list(gm.nopython_signatures),
                          [float64(float64), int64(int64)])
 
+    def test_self_recursive_callee(self):
+        # The slot's declared return type applies only to the result its
+        # caller receives. Recursive calls in the callee return its own type.
+        @jit((types.FunctionType(float64(int64)), int64))
+        def as_float64(fn, x):
+            return fn(x)
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                @jit
+                def factorial(n):
+                    if n <= 1:
+                        return 1
+                    return n * factorial(n - 1)
+
+                if warm:
+                    factorial(1)
+                self.assertPreciseEqual(as_float64(factorial, 20),
+                                        float(2432902008176640000))
+                self.assertPreciseEqual(factorial(20), 2432902008176640000)
+                self.assertEqual(list(factorial.nopython_signatures),
+                                 [int64(int64)])
+
+    def test_mutually_recursive_callees(self):
+        # The slot's declared return type applies only to the result its
+        # caller receives. A call to the other callee returns the other's
+        # own type.
+        @jit((types.FunctionType(float64(int64)), int64))
+        def as_float64(fn, x):
+            return fn(x)
+
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                @jit
+                def is_even(n):
+                    if n == 0:
+                        return 1
+                    return is_odd(n - 1)
+
+                @jit
+                def is_odd(n):
+                    if n == 0:
+                        return 0
+                    return is_even(n - 1)
+
+                if warm:
+                    is_even(1)
+                self.assertPreciseEqual(as_float64(is_even, 10), 1.0)
+                self.assertPreciseEqual((is_even(10), is_odd(10)), (1, 0))
+                for callee in (is_even, is_odd):
+                    self.assertEqual(list(callee.nopython_signatures),
+                                     [int64(int64)])
+
     def test_compilation_disabled(self):
         @jit(int64(int64))
         def gm(x):
