@@ -29,10 +29,17 @@ import numba.core.event as ev
 def _call_overload(dispatcher_type, *args):
     """Call the overload that a dispatcher has for the types of *args*.
 
-    Only the adapters compiled by ``Dispatcher._get_return_adapter`` call this
-    function. They pass the dispatcher's Numba type, which holds only a weak
-    reference to the dispatcher, so an adapter does not keep it alive. Calling
-    the dispatcher itself would bind the arguments to its parameters again.
+    Only adapters compiled by ``Dispatcher._get_return_adapter`` call this
+    function. They call it from compiled code. This function has no Python
+    implementation. *dispatcher_type* is the Numba type of the dispatcher.
+    The dispatcher type refers to the dispatcher weakly, so an adapter does
+    not keep the dispatcher alive.
+
+    An adapter receives one value for each parameter of the function, as
+    the overload expects. A star parameter (``*args``) receives one value
+    like any other parameter. If the adapter called the dispatcher
+    directly, Numba would match the values to the function's parameters
+    again and pack the star parameter's value into a tuple.
     """
 
 
@@ -226,8 +233,10 @@ class _DispatcherBase(_dispatcher.Dispatcher):
 
         # A mapping of signatures to compile results
         self.overloads = collections.OrderedDict()
-        # A mapping of (args, return_type) to the compile results of the
-        # adapters made by get_compile_result(). They are not overloads.
+        # A mapping of (argument types, return type) to the compile results
+        # of the adapters that get_compile_result() makes. Adapters do not
+        # participate in dispatch, so they are stored separately from the
+        # overloads.
         self._return_adapters = {}
 
         self.py_func = py_func
@@ -961,14 +970,19 @@ class Dispatcher(serialize.ReduceMixin, _MemoMixin, _DispatcherBase):
         """Compile (if needed) and return the compilation result with the
         given signature.
 
-        The overload for the argument types of *sig* is returned when its
-        return type is the return type of *sig*, or is a literal type of
-        that type with the same LLVM value type. It is also returned when
-        *sig* has no return type or a return type that is not precise.
-        Otherwise the result is an adapter with the signature *sig*. The
-        adapter calls that overload and converts the return value. The
-        overload itself is compiled from the argument types alone and is
-        never replaced.
+        If needed, Numba compiles the dispatcher's function from the
+        argument types of *sig* alone. The return type of *sig* has no
+        effect on that overload. This method never replaces an existing
+        overload. This method returns the overload in three cases:
+
+        - the overload's return type is the return type of *sig*;
+        - the overload's return type is a literal type of the return type
+          of *sig*, and the two return types have the same LLVM value type;
+        - *sig* has no return type, or a return type that is not precise.
+
+        In every other case, this method returns an adapter with the
+        signature *sig*. The adapter calls the overload and converts the
+        overload's return value as a ``return`` statement would.
 
         Returns ``CompileResult``.
         Raises ``NumbaError`` if the signature is incompatible.
@@ -987,9 +1001,10 @@ class Dispatcher(serialize.ReduceMixin, _MemoMixin, _DispatcherBase):
         actual = cres.signature.return_type
         if actual == return_type:
             return cres
-        # FunctionType unliterals its signature. An inferred Literal return
-        # type matches when it has the same LLVM value type as the
-        # unliteral return type.
+        # A FunctionType signature contains no literal types. Therefore, an
+        # inferred Literal return type differs from the return type declared
+        # by the FunctionType. The overload is still returned for that
+        # signature when the two types have the same LLVM value type.
         if (types.unliteral(actual) == return_type and
                 self.targetctx.get_value_type(actual) ==
                 self.targetctx.get_value_type(return_type)):
@@ -997,17 +1012,19 @@ class Dispatcher(serialize.ReduceMixin, _MemoMixin, _DispatcherBase):
         return self._get_return_adapter(atypes, return_type)
 
     def _get_return_adapter(self, args, return_type):
-        """Return the compilation result of an adapter with the signature
-        ``return_type(*args)``. The adapter calls the overload for *args*
-        and converts its result the way a ``return`` statement converts a
-        value.
+        """Return the compile result of the adapter for
+        ``return_type(*args)``.
 
-        Adapters are kept apart from ``self.overloads``: they take no part
-        in dispatch and are not saved to the on-disk cache. An adapter is
-        not a signature of the function, so it is compiled even when
-        ``disable_compile`` has disabled the compilation of new signatures.
+        The adapter is a compiled function with that signature. It calls
+        the overload for *args* and converts the overload's result as a
+        ``return`` statement would. The overload must exist.
 
-        Raises ``TypingError`` if the return type cannot be converted.
+        An adapter is not an overload. It does not participate in dispatch
+        and is not saved to the on-disk cache. It is compiled even when
+        ``disable_compile()`` has disabled the compilation of new
+        signatures.
+
+        Raises ``TypingError`` if no conversion to *return_type* exists.
         """
         key = args, return_type
         cres = self._return_adapters.get(key)
@@ -1027,9 +1044,12 @@ class Dispatcher(serialize.ReduceMixin, _MemoMixin, _DispatcherBase):
             exec(f'def adapter({names}):\n'
                  f'    return call(callee, {names})\n', glbls)
             adapter = glbls['adapter']
-            # Include the overload's symbol name so that a copy of the adapter
-            # in a caller's on-disk cache does not match an adapter for an
-            # overload with another symbol name.
+            # A caller compiled with cache=True saves a copy of the adapter.
+            # A process that loads the caller may already have a function
+            # under the copy's symbol name. If it does, the caller calls that
+            # function instead of the copy. The adapter's name contains the
+            # overload's symbol name. A function under the copy's name is
+            # therefore an adapter of an overload with that symbol name.
             adapter.__qualname__ = (f'{overload.fndesc.mangled_name}.'
                                     f'<adapter {return_type}>')
             flags = compiler.Flags()

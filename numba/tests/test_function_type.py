@@ -1490,9 +1490,9 @@ class TestFunctionTypeReturnMismatch(TestCase):
         self.assertEqual(gm(), "hello")
 
     def test_callee_keeps_return_type(self):
-        # A declared return type converts the value for that caller only.
-        # The callee serves every other caller with its inferred type, in
-        # either order of first use.
+        # The declared return type of the parameter applies only to the
+        # result that the caller receives. Every other caller receives the
+        # callee's inferred return type, in either order of first use.
         big = 2 ** 53
 
         @jit((types.FunctionType(float64(int64)), int64))
@@ -1519,7 +1519,7 @@ class TestFunctionTypeReturnMismatch(TestCase):
                 self.assertPreciseEqual(gm(big), big + 1)
 
     def test_direct_call_and_declared_return(self):
-        # One caller links the callee and an adapter for it
+        # One caller calls the callee directly and through an adapter
         @jit
         def gm(x):
             return x + 1
@@ -1549,8 +1549,9 @@ class TestFunctionTypeReturnMismatch(TestCase):
                          [float64(float64), int64(int64)])
 
     def test_self_recursive_callee(self):
-        # The slot's declared return type applies only to the result its
-        # caller receives. Recursive calls in the callee return its own type.
+        # The declared return type of the parameter applies only to the
+        # result that the caller receives. Recursive calls in the callee
+        # return the callee's own type.
         @jit((types.FunctionType(float64(int64)), int64))
         def as_float64(fn, x):
             return fn(x)
@@ -1572,9 +1573,9 @@ class TestFunctionTypeReturnMismatch(TestCase):
                                  [int64(int64)])
 
     def test_mutually_recursive_callees(self):
-        # The slot's declared return type applies only to the result its
-        # caller receives. A call to the other callee returns the other's
-        # own type.
+        # The declared return type of the parameter applies only to the
+        # result that the caller receives. A call to the other callee
+        # returns the other callee's own type.
         @jit((types.FunctionType(float64(int64)), int64))
         def as_float64(fn, x):
             return fn(x)
@@ -1706,7 +1707,7 @@ class TestFunctionTypeReturnMismatch(TestCase):
                 self.assertIs(gm.get_compile_result(sig), overload)
 
     def test_array_result(self):
-        # Without NRT an adapter cannot return an array
+        # Without NRT, an adapter cannot return an array
         @jit
         def gm(n):
             return np.arange(n)
@@ -1767,8 +1768,8 @@ class TestFunctionTypeReturnMismatch(TestCase):
         self.assertPreciseEqual(gm(10, 5, 6), 12)
 
     def test_one_value_per_parameter(self):
-        # A slot passes one value for each parameter, regardless of the
-        # parameter's kind
+        # The adapter passes one value for each parameter of the callee,
+        # regardless of the parameter's kind
         def star(x, *rest):
             return x + rest
 
@@ -1911,11 +1912,13 @@ class TestFunctionTypeReturnMismatch(TestCase):
 
 
 class TestFunctionTypeAdapterCache(TestCase):
-    # A caller compiled with cache=True keeps a copy of each adapter that it
-    # uses. A process that loads the caller replaces the copy with a function
-    # that it already holds under the copy's symbol name. In each process
-    # below, the first adapter is the fourth function compiled, so its symbol
-    # name has the same counter value in both processes.
+    # A caller compiled with cache=True saves a copy of each adapter that it
+    # uses. A process that loads the caller checks whether it already has a
+    # function under the copy's symbol name. If it does, the caller calls
+    # that function and not the copy. A symbol name contains a count of the
+    # functions compiled so far. In each process below, the first adapter is
+    # the fourth function compiled, so the count in its symbol name is the
+    # same in both processes.
     source = """
 import sys
 from numba import jit, types, int64, float64, float32
@@ -1960,7 +1963,8 @@ if sys.argv[1] == 'fill':
     assert cached_caller(0, 3) == 4.0
 elif sys.argv[1] == 'same_named_callee':
     callee = make_callee(100)
-    # Compiling it before its caller gives it a symbol name unlike callee_1's.
+    # This callee is compiled before its caller, so its symbol name differs
+    # from callee_1's.
     callee(0)
     check(callee, float64)
 else:
