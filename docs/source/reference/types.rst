@@ -193,6 +193,13 @@ Automatic overload         yes            no               no
 \* at least one of the items in a sequence of first-class function objects must
 have a precise type.
 
+A :term:`JIT` compiled function can be passed to a parameter typed as
+``types.FunctionType`` with a declared signature. Numba compiles the function
+from the argument types of that signature, and the function keeps its own
+return type for every caller. If the declared return type differs from the
+function's own return type, Numba converts the result for that parameter as a
+``return`` statement would, and raises an error if no conversion exists.
+
 
 Wrapper Address Protocol - WAP
 ++++++++++++++++++++++++++++++
