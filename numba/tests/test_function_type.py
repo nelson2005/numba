@@ -1936,16 +1936,16 @@ callee_2 = make_callee(2)
 
 
 @jit((types.FunctionType(float64(int64)),))
-def float64_slot(fn):
+def as_float64_function(fn):
     return fn
 
 
 @jit(cache=True)
 def cached_caller(i, x):
     if i == 0:
-        fn = float64_slot(callee_1)
+        fn = as_float64_function(callee_1)
     else:
-        fn = float64_slot(callee_2)
+        fn = as_float64_function(callee_2)
     return fn(x)
 
 
