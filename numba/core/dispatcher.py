@@ -16,12 +16,45 @@ from numba.core import (
 )
 from numba.core.compiler_lock import global_compiler_lock
 from numba.core.typeconv.rules import default_type_manager
-from numba.core.typing.templates import fold_arguments
+from numba.core.typing.templates import (
+    fold_arguments, infer_global, AbstractTemplate)
+from numba.core.imputils import lower_builtin
 from numba.core.typing.typeof import Purpose, typeof
 from numba.core.bytecode import get_code_object
 from numba.core.caching import NullCache, FunctionCache
 from numba.core import entrypoints
 import numba.core.event as ev
+
+
+def _call_overload(dispatcher_type, *args):
+    """Call the overload that a dispatcher has for the types of *args*.
+
+    Only adapters compiled by ``Dispatcher._get_return_adapter`` call this
+    function. They call it from compiled code. This function has no Python
+    implementation. *dispatcher_type* is the Numba type of the dispatcher.
+    The dispatcher type refers to the dispatcher weakly, so an adapter does
+    not keep the dispatcher alive.
+
+    An adapter receives one value for each parameter of the function, as
+    the overload expects. A star parameter (``*args``) receives one value
+    like any other parameter. If the adapter called the dispatcher
+    directly, Numba would match the values to the function's parameters
+    again and pack the star parameter's value into a tuple.
+    """
+
+
+@infer_global(_call_overload)
+class _CallOverload(AbstractTemplate):
+    def generic(self, args, kws):
+        overload = args[0].instance_type.dispatcher.overloads[args[1:]]
+        return typing.signature(overload.signature.return_type, *args)
+
+
+@lower_builtin(_call_overload, types.TypeRef, types.VarArg(types.Any))
+def _lower_call_overload(context, builder, sig, args):
+    fnty = sig.args[0].instance_type
+    callee_sig = typing.signature(sig.return_type, *sig.args[1:])
+    return context.get_function(fnty, callee_sig)(builder, args[1:])
 
 
 class OmittedArg(object):
@@ -200,6 +233,11 @@ class _DispatcherBase(_dispatcher.Dispatcher):
 
         # A mapping of signatures to compile results
         self.overloads = collections.OrderedDict()
+        # A mapping of (argument types, return type) to the compile results
+        # of the adapters that get_compile_result() makes. Adapters do not
+        # participate in dispatch, so they are stored separately from the
+        # overloads.
+        self._return_adapters = {}
 
         self.py_func = py_func
         # other parts of Numba assume the old Python 2 name for code object
@@ -245,6 +283,7 @@ class _DispatcherBase(_dispatcher.Dispatcher):
     def _reset_overloads(self):
         self._clear()
         self.overloads.clear()
+        self._return_adapters.clear()
 
     def _make_finalizer(self):
         """
@@ -252,6 +291,7 @@ class _DispatcherBase(_dispatcher.Dispatcher):
         related compiled functions.
         """
         overloads = self.overloads
+        adapters = self._return_adapters
         targetctx = self.targetctx
 
         # Early-bind utils.shutting_down() into the function's local namespace
@@ -263,7 +303,7 @@ class _DispatcherBase(_dispatcher.Dispatcher):
                 return
             # This function must *not* hold any reference to self:
             # we take care to bind the necessary objects in the closure.
-            for cres in overloads.values():
+            for cres in [*overloads.values(), *adapters.values()]:
                 try:
                     targetctx.remove_user_function(cres.entry_point)
                 except KeyError:
@@ -930,33 +970,98 @@ class Dispatcher(serialize.ReduceMixin, _MemoMixin, _DispatcherBase):
         """Compile (if needed) and return the compilation result with the
         given signature.
 
+        If needed, Numba compiles the dispatcher's function from the
+        argument types of *sig* alone. The return type of *sig* has no
+        effect on that overload. This method never replaces an existing
+        overload. This method returns the overload in three cases:
+
+        - the overload's return type is the return type of *sig*;
+        - the overload's return type is a literal type of the return type
+          of *sig*, and the two return types have the same LLVM value type;
+        - *sig* has no return type, or a return type that is not precise.
+
+        In every other case, this method returns an adapter with the
+        signature *sig*. The adapter calls the overload and converts the
+        overload's return value as a ``return`` statement would.
+
         Returns ``CompileResult``.
         Raises ``NumbaError`` if the signature is incompatible.
         """
         atypes = tuple(sig.args)
         if atypes not in self.overloads:
             if self._can_compile:
-                # Pass the full signature so a declared return type (e.g. from
-                # FunctionType) seeds compilation instead of inferring a
-                # Literal return (see
-                # https://github.com/numba/numba/issues/10755).
-                self.compile(sig)
+                self.compile(atypes)
             else:
                 msg = f"{sig} not available and compilation disabled"
                 raise errors.TypingError(msg)
         cres = self.overloads[atypes]
-        # Overloads are keyed by args only, so a pre-existing overload may
-        # still have a mismatched return. Reject when LLVM value types
-        # differ (no cast is inserted at the FunctionType call).
         _, return_type = sigutils.normalize_signature(sig)
-        if return_type is not None and return_type.is_precise():
-            actual = cres.signature.return_type
-            if (self.targetctx.get_value_type(actual) !=
-                    self.targetctx.get_value_type(return_type)):
-                msg = (f"mismatch of return type: {actual} "
-                       f"vs {return_type}")
+        if return_type is None or not return_type.is_precise():
+            return cres
+        actual = cres.signature.return_type
+        if actual == return_type:
+            return cres
+        # A FunctionType signature contains no literal types. Therefore, an
+        # inferred Literal return type differs from the return type declared
+        # by the FunctionType. The overload is still returned for that
+        # signature when the two types have the same LLVM value type.
+        if (types.unliteral(actual) == return_type and
+                self.targetctx.get_value_type(actual) ==
+                self.targetctx.get_value_type(return_type)):
+            return cres
+        return self._get_return_adapter(atypes, return_type)
+
+    def _get_return_adapter(self, args, return_type):
+        """Return the compile result of the adapter for
+        ``return_type(*args)``.
+
+        The adapter is a compiled function with that signature. It calls
+        the overload for *args* and converts the overload's result as a
+        ``return`` statement would. The overload must exist.
+
+        An adapter is not an overload. It does not participate in dispatch
+        and is not saved to the on-disk cache. It is compiled even when
+        ``disable_compile()`` has disabled the compilation of new
+        signatures.
+
+        Raises ``TypingError`` if no conversion to *return_type* exists.
+        """
+        key = args, return_type
+        cres = self._return_adapters.get(key)
+        if cres is not None:
+            return cres
+        with global_compiler_lock:
+            cres = self._return_adapters.get(key)
+            if cres is not None:
+                return cres
+            overload = self.overloads[args]
+            actual = overload.signature.return_type
+            if self.typingctx.can_convert(actual, return_type) is None:
+                msg = f"mismatch of return type: {actual} vs {return_type}"
                 raise errors.TypingError(msg)
-        return cres
+            names = ', '.join(f'arg{i}' for i in range(len(args)))
+            glbls = {'call': _call_overload, 'callee': types.Dispatcher(self)}
+            exec(f'def adapter({names}):\n'
+                 f'    return call(callee, {names})\n', glbls)
+            adapter = glbls['adapter']
+            # A caller compiled with cache=True saves a copy of the adapter.
+            # A process that loads the caller may already have a function
+            # under the copy's symbol name. If it does, the caller calls that
+            # function instead of the copy. The adapter's name contains the
+            # overload's symbol name. A function under the copy's name is
+            # therefore an adapter of an overload with that symbol name.
+            adapter.__qualname__ = (f'{overload.fndesc.mangled_name}.'
+                                    f'<adapter {return_type}>')
+            flags = compiler.Flags()
+            flags.nrt = True
+            flags.no_cfunc_wrapper = self.targetoptions.get(
+                'no_cfunc_wrapper', False)
+            cres = compiler.compile_extra(self.typingctx, self.targetctx,
+                                          adapter, args=args,
+                                          return_type=return_type,
+                                          flags=flags, locals={})
+            self._return_adapters[key] = cres
+            return cres
 
     def recompile(self):
         """
